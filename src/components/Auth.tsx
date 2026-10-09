@@ -34,12 +34,16 @@ export default function Auth({ onAuthSuccess }: { onAuthSuccess: () => void }) {
         // Create user doc - assign admin if it matches the specific email
         const assignedRole = (email.toLowerCase() === 'negeseshambel@gmail.com' || username.toLowerCase() === 'shambel121419') ? 'admin' : 'user';
         
-        await setDoc(doc(db, 'users', userCredential.user.uid), {
-          email: userCredential.user.email,
-          fullName: fullName,
-          role: assignedRole,
-          createdAt: serverTimestamp()
-        });
+        try {
+          await setDoc(doc(db, 'users', userCredential.user.uid), {
+            email: userCredential.user.email,
+            fullName: fullName,
+            role: assignedRole,
+            createdAt: serverTimestamp(),
+          });
+        } catch (dbErr: any) {
+          console.warn('User profile creation notice (will synchronize when online):', dbErr?.message || dbErr);
+        }
         setSuccess('Account created successfully! You are now logged in.');
         onAuthSuccess();
       }

@@ -23,10 +23,11 @@ import {
   LogOut,
   LogIn,
   Share2,
+  FileDown,
 } from 'lucide-react';
 import { VOICE_CHARACTERS } from './data/voices';
 import { SupportedLanguage, DictationMode, ToastNotification } from './types';
-import { pcmToWavBlob, exportToWord, exportToPDF } from './utils/audio';
+import { pcmToWavBlob, blobToBase64, exportToWord, exportToPDF, exportToTxt, prepareAudioForTranscription } from './utils/audio';
 
 import { auth, db } from './lib/firebase';
 import { onAuthStateChanged, signOut, createUserWithEmailAndPassword, signInWithEmailAndPassword } from 'firebase/auth';
@@ -99,9 +100,27 @@ export default function App() {
 
   // Audio File Transcriber States
   const [audioFile, setAudioFile] = useState<File | null>(null);
+  const [audioSourceLang, setAudioSourceLang] = useState<'auto' | SupportedLanguage>('auto');
   const [isTranscribingAudio, setIsTranscribingAudio] = useState(false);
   const [isDetectingLang, setIsDetectingLang] = useState(false);
   const [audioTranscript, setAudioTranscript] = useState('');
+  const [audioFileUrl, setAudioFileUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (audioFile) {
+      const url = URL.createObjectURL(audioFile);
+      setAudioFileUrl(url);
+      return () => {
+        URL.revokeObjectURL(url);
+      };
+    } else {
+      setAudioFileUrl(null);
+    }
+  }, [audioFile]);
+
+  // Gemini Model Engine Tier & AI Enhancement States (internal automatic cascade)
+  const [geminiModelTier] = useState<'auto'>('auto');
+  const [isEnhancing, setIsEnhancing] = useState(false);
 
   // Live Audio Recording (Direct mic buffer for Gemini)
   const [isRecordingGemini, setIsRecordingGemini] = useState(false);
@@ -133,25 +152,50 @@ export default function App() {
 
 
   useEffect(() => {
+    let isMounted = true;
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+      if (!isMounted) return;
       setUser(currentUser);
       if (currentUser) {
-        const userDoc = await getDoc(doc(db, 'users', currentUser.uid));
-        if (userDoc.exists()) {
-          const fetchedRole = userDoc.data().role;
-          setUserRole(currentUser.email === 'negeseshambel@gmail.com' ? 'admin' : fetchedRole);
-        } else if (currentUser.email === 'negeseshambel@gmail.com') {
+        // Fast-path known admin email so privileges are immediate
+        const isAdminEmail = currentUser.email?.toLowerCase() === 'negeseshambel@gmail.com';
+        if (isAdminEmail) {
           setUserRole('admin');
-        } else {
-          setUserRole('user');
+        }
+
+        try {
+          const userDoc = await getDoc(doc(db, 'users', currentUser.uid));
+          if (!isMounted) return;
+          if (userDoc.exists()) {
+            const fetchedRole = userDoc.data()?.role;
+            setUserRole(isAdminEmail ? 'admin' : (fetchedRole || 'user'));
+          } else if (isAdminEmail) {
+            setUserRole('admin');
+          } else {
+            setUserRole('user');
+          }
+        } catch (err: any) {
+          // If offline or network timeout, gracefully preserve user role without uncaught errors
+          console.warn('Notice: Firestore user sync operating in offline fallback mode:', err?.message || err);
+          if (!isMounted) return;
+          if (isAdminEmail) {
+            setUserRole('admin');
+          } else {
+            setUserRole('user');
+          }
         }
       } else {
         setUserRole(null);
       }
-      setIsAuthChecking(false);
+      if (isMounted) {
+        setIsAuthChecking(false);
+      }
     });
 
-    return () => unsubscribe();
+    return () => {
+      isMounted = false;
+      unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -201,9 +245,11 @@ export default function App() {
     hasWebSpeechAPIRef.current = true;
 
     let isActive = true;
+    let restartTimeoutId: any = null;
     const recognition = new SpeechRecognition();
     recognition.continuous = true;
     recognition.interimResults = true;
+    recognition.maxAlternatives = 3; // Request multiple alternatives to handle unclear audio better internally
     recognition.lang = sourceLang;
 
     recognition.onstart = () => {
@@ -267,16 +313,26 @@ export default function App() {
         setIsListening(false);
         isListeningRef.current = false;
       }
+
+      if (event.error === 'network') {
+        setError('Network connectivity is low or dropped. Attempting to seamlessly reconnect dictation...');
+      }
     };
 
     recognition.onend = () => {
       isRecognizingRef.current = false;
       if (isActive && isListeningRef.current && !isVadPausedRef.current) {
-        try {
-          recognition.start();
-        } catch {
-          // ignore already starting
-        }
+        // Robust reconnect with slight delay to prevent tight crash loop
+        clearTimeout(restartTimeoutId);
+        restartTimeoutId = setTimeout(() => {
+          if (isActive && isListeningRef.current && !isVadPausedRef.current) {
+            try {
+              recognition.start();
+            } catch {
+              // ignore already starting
+            }
+          }
+        }, 150);
       } else if (!isListeningRef.current) {
         setInterimTranscript('');
       }
@@ -292,6 +348,7 @@ export default function App() {
 
     return () => {
       isActive = false;
+      clearTimeout(restartTimeoutId);
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -346,20 +403,16 @@ export default function App() {
           
           // Send to Gemini
           try {
-            const reader = new FileReader();
-            reader.readAsDataURL(audioBlob);
-            reader.onloadend = async () => {
-              const base64Data = (reader.result as string).split(',')[1];
-              const response = await fetch('/api/transcribe-audio', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ audioBase64: base64Data, mimeType, sourceLang }),
-              });
-              const data = await response.json();
-              if (data.transcription) {
-                setTranscript((prev) => (prev ? prev + ' ' + data.transcription : data.transcription));
-              }
-            };
+            const base64Data = await blobToBase64(audioBlob);
+            const response = await fetch('/api/transcribe-audio', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ audioBase64: base64Data, mimeType, sourceLang }),
+            });
+            const data = await response.json();
+            if (data.transcription) {
+              setTranscript((prev) => (prev ? prev + ' ' + data.transcription : data.transcription));
+            }
           } catch (err) {
             console.error("Universal dictation chunk failed:", err);
           }
@@ -491,24 +544,48 @@ export default function App() {
         setIsTranscribingAudio(true);
 
         try {
-          const reader = new FileReader();
-          reader.readAsDataURL(audioBlob);
-          reader.onloadend = async () => {
-            const base64Data = (reader.result as string).split(',')[1];
+          const micFile = new File([audioBlob], 'mic-recording.webm', { type: mimeType });
+          const chunks = await prepareAudioForTranscription(micFile);
+          const parts: string[] = [];
+          let lastDetected: SupportedLanguage | null = null;
+
+          for (let i = 0; i < chunks.length; i++) {
+            if (chunks.length > 1) {
+              showToast(`Transcribing part ${i + 1} of ${chunks.length}...`, 'loading');
+            }
+            const chunk = chunks[i];
             const response = await fetch('/api/transcribe-audio', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ audioBase64: base64Data, mimeType, sourceLang }),
+              body: JSON.stringify({
+                audioBase64: chunk.base64,
+                mimeType: chunk.mimeType,
+                sourceLang,
+                modelPreference: geminiModelTier !== 'auto' ? geminiModelTier : undefined,
+              }),
             });
 
             const data = await response.json();
             if (!response.ok) throw new Error(data.error || 'Transcription failed');
 
             if (data.transcription) {
-              setTranscript((prev) => (prev ? prev + '\n\n' + data.transcription : data.transcription));
-              showToast('Microphone recording transcribed!', 'success');
+              parts.push(data.transcription.trim());
+              if (data.detectedLanguage) {
+                lastDetected = data.detectedLanguage;
+              }
             }
-          };
+          }
+
+          if (parts.length > 0) {
+            const fullText = parts.join('\n\n');
+            setTranscript((prev) => (prev ? prev + '\n\n' + fullText : fullText));
+            if (lastDetected && lastDetected !== sourceLang) {
+              setSourceLang(lastDetected);
+            }
+            showToast('Microphone recording transcribed!', 'success');
+          } else {
+            showToast('No audible speech detected in this recording.', 'info');
+          }
         } catch (err: any) {
           console.error(err);
           showToast(err.message || 'Transcription error', 'error');
@@ -568,6 +645,7 @@ export default function App() {
           text: transcript,
           sourceLang: getLanguageLabel(sourceLang),
           targetLang: getLanguageLabel(targetLang),
+          modelPreference: geminiModelTier !== 'auto' ? geminiModelTier : undefined,
         }),
       });
 
@@ -686,6 +764,55 @@ export default function App() {
     showToast('Speech playback stopped', 'info');
   };
 
+  const handleAiEnhance = async (
+    targetText: string,
+    setText: (val: string) => void,
+    action: 'polish' | 'summarize' | 'bullet-points'
+  ) => {
+    if (!targetText || !targetText.trim()) {
+      showToast('No text available to enhance.', 'error');
+      return;
+    }
+    setIsEnhancing(true);
+    showToast(
+      action === 'summarize'
+        ? 'Gemini generating executive summary...'
+        : action === 'bullet-points'
+        ? 'Gemini extracting key action items...'
+        : 'Gemini polishing grammar & punctuation...',
+      'loading'
+    );
+    try {
+      const response = await fetch('/api/ai-enhance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: targetText,
+          action,
+          lang: sourceLang,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Enhancement failed');
+      if (data.enhancedText) {
+        setText(data.enhancedText);
+        showToast(
+          action === 'summarize'
+            ? 'Executive summary generated!'
+            : action === 'bullet-points'
+            ? 'Key points extracted!'
+            : 'Text polished & punctuated!',
+          'success'
+        );
+      }
+    } catch (err: any) {
+      console.error(err);
+      showToast(err.message || 'Failed to enhance text.', 'error');
+    } finally {
+      setIsEnhancing(false);
+    }
+  };
+
   const transcribeAudioFile = async () => {
     if (!audioFile) {
       showToast('Please select an audio file first.', 'error');
@@ -693,37 +820,66 @@ export default function App() {
     }
 
     setIsTranscribingAudio(true);
-    showToast('Uploading and transcribing audio with AI...', 'loading');
-
-    const fileToBase64 = (file: File): Promise<string> => {
-      return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.readAsDataURL(file);
-        reader.onload = () => resolve((reader.result as string).split(',')[1]);
-        reader.onerror = (error) => reject(error);
-      });
-    };
+    showToast('Optimizing & preparing audio for Gemini...', 'loading');
 
     try {
-      const base64Data = await fileToBase64(audioFile);
-      const response = await fetch('/api/transcribe-audio', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          audioBase64: base64Data,
-          mimeType: audioFile.type || 'audio/mp3',
-          sourceLang,
-        }),
-      });
+      // High-performance downsampling to 16kHz mono WAV and segment chunking for large megabyte audio files
+      const chunks = await prepareAudioForTranscription(audioFile);
+      const transcriptParts: string[] = [];
+      let detectedLang: SupportedLanguage | null = null;
+      let lastModelUsed = '';
 
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Audio transcription failed');
+      for (let i = 0; i < chunks.length; i++) {
+        if (chunks.length > 1) {
+          showToast(`Transcribing part ${i + 1} of ${chunks.length} with Gemini AI...`, 'loading');
+        } else {
+          showToast('Transcribing audio with Gemini AI...', 'loading');
+        }
 
-      if (data.transcription) {
-        setAudioTranscript(data.transcription.trim());
-        showToast('Audio file transcribed successfully!', 'success');
+        const chunk = chunks[i];
+        const response = await fetch('/api/transcribe-audio', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64: chunk.base64,
+            mimeType: chunk.mimeType,
+            sourceLang: audioSourceLang !== 'auto' ? audioSourceLang : undefined,
+            modelPreference: geminiModelTier !== 'auto' ? geminiModelTier : undefined,
+          }),
+        });
+
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `Transcription failed on segment ${i + 1}`);
+
+        if (data.transcription) {
+          transcriptParts.push(data.transcription.trim());
+          if (data.detectedLanguage) {
+            detectedLang = data.detectedLanguage;
+          }
+          if (data.modelUsed) {
+            lastModelUsed = data.modelUsed;
+          }
+        }
+      }
+
+      if (transcriptParts.length > 0) {
+        const fullTranscription = transcriptParts.join('\n\n');
+        setAudioTranscript(fullTranscription);
+        if (detectedLang && detectedLang !== sourceLang) {
+          setSourceLang(detectedLang);
+          showToast(
+            `Transcribed (${chunks.length > 1 ? `${chunks.length} parts` : 'Fast'}) via ${lastModelUsed || 'Gemini'}! Detected: ${getLanguageLabel(detectedLang)}`,
+            'success'
+          );
+        } else {
+          showToast(
+            `Transcribed ${chunks.length > 1 ? `all ${chunks.length} parts` : 'audio file'} successfully via ${lastModelUsed || 'Gemini AI'}!`,
+            'success'
+          );
+        }
       } else {
-        throw new Error('Transcription response was empty');
+        setAudioTranscript('');
+        showToast('No audible speech detected in the audio file.', 'info');
       }
     } catch (err: any) {
       console.error(err);
@@ -1238,6 +1394,37 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* AI Quick Polish & Summarize Bar */}
+                  <div className="px-3 py-1.5 bg-slate-950/40 border-b border-slate-800/80 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                      <Sparkles className="w-3 h-3 text-indigo-400" /> AI Tools:
+                    </span>
+                    <button
+                      onClick={() => handleAiEnhance(transcript, setTranscript, 'polish')}
+                      disabled={!transcript || isEnhancing}
+                      className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/20 disabled:opacity-30 transition-colors cursor-pointer"
+                      title="AI Grammar, punctuation and clarity refinement"
+                    >
+                      ✨ Polish & Punctuate
+                    </button>
+                    <button
+                      onClick={() => handleAiEnhance(transcript, setTranscript, 'summarize')}
+                      disabled={!transcript || isEnhancing}
+                      className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 border border-purple-500/20 disabled:opacity-30 transition-colors cursor-pointer"
+                      title="Create an executive summary"
+                    >
+                      📋 Summarize
+                    </button>
+                    <button
+                      onClick={() => handleAiEnhance(transcript, setTranscript, 'bullet-points')}
+                      disabled={!transcript || isEnhancing}
+                      className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/20 disabled:opacity-30 transition-colors cursor-pointer"
+                      title="Extract structured key action items"
+                    >
+                      📌 Key Points
+                    </button>
+                  </div>
+
                   {/* Textarea Area */}
                   <div className="relative flex-grow p-4 flex flex-col">
                     <textarea
@@ -1307,6 +1494,16 @@ export default function App() {
 
                     <div className="flex items-center gap-1.5">
                       <button
+                        id="btn-export-source-txt"
+                        onClick={() => exportToTxt(transcript, 'SourceTranscript.txt')}
+                        disabled={!transcript}
+                        className="px-2.5 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-750 text-slate-300 transition-colors disabled:opacity-30 flex items-center gap-1 cursor-pointer"
+                        title="Export to Plain Text"
+                      >
+                        <FileDown className="w-3.5 h-3.5" />
+                        TXT
+                      </button>
+                      <button
                         id="btn-export-source-word"
                         onClick={() => exportToWord(transcript, 'SourceTranscript.doc')}
                         disabled={!transcript}
@@ -1354,6 +1551,37 @@ export default function App() {
                         <option value="am-ET">Amharic (አማርኛ)</option>
                       </select>
                     </div>
+                  </div>
+
+                  {/* AI Quick Polish & Summarize Bar */}
+                  <div className="px-3 py-1.5 bg-slate-950/40 border-b border-slate-800/80 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                      <Sparkles className="w-3 h-3 text-purple-400" /> AI Tools:
+                    </span>
+                    <button
+                      onClick={() => handleAiEnhance(translatedText, setTranslatedText, 'polish')}
+                      disabled={!translatedText || isEnhancing}
+                      className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 border border-purple-500/20 disabled:opacity-30 transition-colors cursor-pointer"
+                      title="AI Grammar and clarity refinement"
+                    >
+                      ✨ Polish & Punctuate
+                    </button>
+                    <button
+                      onClick={() => handleAiEnhance(translatedText, setTranslatedText, 'summarize')}
+                      disabled={!translatedText || isEnhancing}
+                      className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/20 disabled:opacity-30 transition-colors cursor-pointer"
+                      title="Create an executive summary"
+                    >
+                      📋 Summarize
+                    </button>
+                    <button
+                      onClick={() => handleAiEnhance(translatedText, setTranslatedText, 'bullet-points')}
+                      disabled={!translatedText || isEnhancing}
+                      className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/20 disabled:opacity-30 transition-colors cursor-pointer"
+                      title="Extract structured key points"
+                    >
+                      📌 Key Points
+                    </button>
                   </div>
 
                   {/* Textarea Area */}
@@ -1425,6 +1653,16 @@ export default function App() {
                     </div>
 
                     <div className="flex items-center gap-1.5">
+                      <button
+                        id="btn-export-target-txt"
+                        onClick={() => exportToTxt(translatedText, 'TranslatedText.txt')}
+                        disabled={!translatedText}
+                        className="px-2.5 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-750 text-slate-300 transition-colors disabled:opacity-30 flex items-center gap-1 cursor-pointer"
+                        title="Export to Plain Text"
+                      >
+                        <FileDown className="w-3.5 h-3.5" />
+                        TXT
+                      </button>
                       <button
                         id="btn-export-target-word"
                         onClick={() => exportToWord(translatedText, 'TranslatedText.doc')}
@@ -1539,24 +1777,53 @@ export default function App() {
                 </label>
               </div>
 
-              {/* Action Buttons */}
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-                {audioFile ? (
-                  <div className="text-xs text-slate-400 flex items-center gap-2">
-                    <span className="font-medium text-slate-200">{audioFile.name}</span>
-                    <span>({(audioFile.size / (1024 * 1024)).toFixed(2)} MB)</span>
-                    <button
-                      onClick={() => setAudioFile(null)}
-                      className="text-rose-400 hover:underline text-[11px] cursor-pointer"
-                    >
-                      Remove
-                    </button>
+              {/* Audio Player Preview (if file loaded) */}
+              {audioFile && audioFileUrl && (
+                <div className="bg-slate-950/80 border border-slate-800/80 rounded-xl p-3 flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-xs text-slate-300">
+                    <span className="flex items-center gap-2 font-medium truncate max-w-[280px]">
+                      <Volume2 className="w-4 h-4 text-indigo-400 shrink-0" />
+                      {audioFile.name}
+                    </span>
+                    <span className="text-slate-500 font-mono text-[11px]">
+                      {(audioFile.size / (1024 * 1024)).toFixed(2)} MB
+                    </span>
                   </div>
-                ) : (
-                  <div className="text-xs text-slate-400">No file chosen yet</div>
-                )}
+                  <audio
+                    id="audio-file-preview-player"
+                    controls
+                    src={audioFileUrl}
+                    className="w-full h-8 accent-indigo-500"
+                  />
+                </div>
+              )}
+
+              {/* Language Selection & Action Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-slate-400 font-medium">Spoken Language:</span>
+                  <select
+                    id="audio-source-lang-select"
+                    value={audioSourceLang}
+                    onChange={(e) => setAudioSourceLang(e.target.value as any)}
+                    className="bg-slate-900 border border-slate-700 hover:border-slate-600 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer"
+                  >
+                    <option value="auto">Auto-Detect (Afaan Oromoo, Amharic, English)</option>
+                    <option value="om-ET">Afaan Oromoo (Qubee)</option>
+                    <option value="am-ET">Amharic (Fidel)</option>
+                    <option value="en-US">English</option>
+                  </select>
+                </div>
 
                 <div className="flex items-center gap-2">
+                  {audioFile && (
+                    <button
+                      onClick={() => setAudioFile(null)}
+                      className="px-3 py-2 rounded-xl text-xs text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                    >
+                      Clear File
+                    </button>
+                  )}
                   <button
                     id="btn-transcribe-file"
                     onClick={transcribeAudioFile}
@@ -1620,6 +1887,15 @@ export default function App() {
                       Send to Live Editor
                     </button>
                     <button
+                      onClick={() => exportToTxt(audioTranscript, 'AudioTranscript.txt')}
+                      disabled={!audioTranscript}
+                      className="px-2.5 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-750 text-slate-300 disabled:opacity-35 cursor-pointer flex items-center gap-1"
+                      title="Export as Plain Text"
+                    >
+                      <FileDown className="w-3 h-3" />
+                      TXT
+                    </button>
+                    <button
                       onClick={() => exportToWord(audioTranscript, 'AudioTranscript.doc')}
                       disabled={!audioTranscript}
                       className="px-2.5 py-1.5 rounded-lg text-xs bg-slate-800 hover:bg-slate-750 text-slate-300 disabled:opacity-35 cursor-pointer"
@@ -1634,6 +1910,34 @@ export default function App() {
                       PDF
                     </button>
                   </div>
+                </div>
+
+                {/* AI Polish & Summarize Toolbar */}
+                <div className="px-3 py-2 bg-slate-950/50 border-b border-slate-800/70 flex flex-wrap items-center gap-2">
+                  <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                    <Sparkles className="w-3 h-3 text-indigo-400" /> AI Tools:
+                  </span>
+                  <button
+                    onClick={() => handleAiEnhance(audioTranscript, setAudioTranscript, 'polish')}
+                    disabled={!audioTranscript || isEnhancing}
+                    className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/20 disabled:opacity-30 transition-colors cursor-pointer"
+                  >
+                    ✨ Polish & Punctuate
+                  </button>
+                  <button
+                    onClick={() => handleAiEnhance(audioTranscript, setAudioTranscript, 'summarize')}
+                    disabled={!audioTranscript || isEnhancing}
+                    className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 border border-purple-500/20 disabled:opacity-30 transition-colors cursor-pointer"
+                  >
+                    📋 Summarize
+                  </button>
+                  <button
+                    onClick={() => handleAiEnhance(audioTranscript, setAudioTranscript, 'bullet-points')}
+                    disabled={!audioTranscript || isEnhancing}
+                    className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/20 disabled:opacity-30 transition-colors cursor-pointer"
+                  >
+                    📌 Key Takeaways
+                  </button>
                 </div>
 
                 <div className="flex-grow p-4 overflow-y-auto mt-2">
@@ -1657,7 +1961,7 @@ export default function App() {
 
         {/* TAB 3: ADMIN DASHBOARD */}
         {activeTab === 'admin' && userRole === 'admin' && (
-          <AdminDashboard />
+          <AdminDashboard currentUser={user} />
         )}
       </main>
 

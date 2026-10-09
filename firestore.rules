@@ -11,19 +11,24 @@ service cloud.firestore {
 
     function isValidUser(data) {
       return data.keys().hasAll(['email', 'role', 'createdAt'])
-        && (data.keys().size() == 3 || (data.keys().hasAll(['fullName']) && data.keys().size() == 4 && data.fullName is string))
+        && data.keys().hasOnly(['email', 'role', 'createdAt', 'fullName', 'status'])
         && data.email is string && data.email.size() <= 256
         && (data.role == 'admin' || data.role == 'user')
+        && (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 256))
+        && (!('status' in data) || (data.status in ['active', 'suspended', 'pending']))
         && data.createdAt is timestamp;
     }
 
     match /users/{userId} {
       allow read: if isOwner(userId) || isAdmin();
-      allow create: if isOwner(userId) && isValidUser(request.resource.data) && request.resource.data.createdAt == request.time;
+      allow create: if (isOwner(userId) || isAdmin()) 
+                    && isValidUser(request.resource.data) 
+                    && request.resource.data.createdAt == request.time;
       allow update: if (isOwner(userId) || isAdmin()) 
                     && isValidUser(request.resource.data)
                     && request.resource.data.createdAt == resource.data.createdAt
                     && (request.resource.data.role == resource.data.role || isAdmin());
+      allow delete: if isAdmin();
     }
   }
 }

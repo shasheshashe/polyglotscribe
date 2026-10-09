@@ -5,6 +5,102 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>Multilingual Scribe - Horn of Africa Speech Dictator & Voice Synthesis</title>
     <meta name="description" content="Horn of Africa Speech Dictator & Professional Voice Synthesis for Afaan Oromoo, Amharic, and English." />
+    
+    <script>
+      // Suppress benign Vite dev server logs and websocket notices in AI Studio iframe
+      (function() {
+        // Intercept Vite HMR WebSocket so browser does not attempt failing WebSocket connection
+        var NativeWebSocket = window.WebSocket;
+        if (NativeWebSocket) {
+          function MockViteHmrSocket(url, protocols) {
+            this.url = url;
+            this.protocols = protocols;
+            this.readyState = 1; // WebSocket.OPEN
+            this.binaryType = 'blob';
+            this.bufferedAmount = 0;
+            this.extensions = '';
+            this.protocol = typeof protocols === 'string' ? protocols : (Array.isArray(protocols) ? protocols[0] : 'vite-hmr');
+            this._listeners = {};
+          }
+          MockViteHmrSocket.prototype.OPEN = 1;
+          MockViteHmrSocket.prototype.CONNECTING = 0;
+          MockViteHmrSocket.prototype.CLOSING = 2;
+          MockViteHmrSocket.prototype.CLOSED = 3;
+          MockViteHmrSocket.prototype.addEventListener = function(type, listener) {
+            if (!this._listeners[type]) this._listeners[type] = [];
+            this._listeners[type].push(listener);
+          };
+          MockViteHmrSocket.prototype.removeEventListener = function(type, listener) {
+            if (!this._listeners[type]) return;
+            this._listeners[type] = this._listeners[type].filter(function(l) { return l !== listener; });
+          };
+          MockViteHmrSocket.prototype.dispatchEvent = function(event) {
+            var listeners = this._listeners[event.type] || [];
+            for (var i = 0; i < listeners.length; i++) {
+              listeners[i].call(this, event);
+            }
+            return true;
+          };
+          MockViteHmrSocket.prototype.send = function() {};
+          MockViteHmrSocket.prototype.close = function() {
+            this.readyState = 3;
+            this.dispatchEvent({ type: 'close', wasClean: true, code: 1000, reason: '' });
+          };
+
+          window.WebSocket = function(url, protocols) {
+            var isViteHmr = false;
+            if (protocols === 'vite-hmr' || (Array.isArray(protocols) && protocols.indexOf('vite-hmr') !== -1)) {
+              isViteHmr = true;
+            } else if (typeof url === 'string' && url.indexOf('token=') !== -1 && url.indexOf('googleapis') === -1) {
+              isViteHmr = true;
+            }
+            if (isViteHmr) {
+              return new MockViteHmrSocket(url, protocols);
+            }
+            return new NativeWebSocket(url, protocols);
+          };
+          window.WebSocket.CONNECTING = 0;
+          window.WebSocket.OPEN = 1;
+          window.WebSocket.CLOSING = 2;
+          window.WebSocket.CLOSED = 3;
+          window.WebSocket.prototype = NativeWebSocket.prototype;
+        }
+
+        var isViteMsg = function(val) {
+          if (!val) return false;
+          var str = typeof val === 'string' ? val : (val && val.message) ? String(val.message) : '';
+          return str.indexOf('[vite]') !== -1 || str.indexOf('vite:') !== -1 || str.indexOf('failed to connect to websocket') !== -1;
+        };
+
+        var methods = ['error', 'warn', 'log', 'info', 'debug'];
+        methods.forEach(function(method) {
+          var original = console[method];
+          if (!original) return;
+          console[method] = function() {
+            var args = Array.prototype.slice.call(arguments);
+            for (var i = 0; i < args.length; i++) {
+              if (isViteMsg(args[i])) return;
+            }
+            original.apply(console, args);
+          };
+        });
+
+        window.addEventListener('error', function(e) {
+          if (isViteMsg(e.message) || (e.error && isViteMsg(e.error.message))) {
+            e.stopImmediatePropagation();
+            e.preventDefault();
+          }
+        }, true);
+
+        window.addEventListener('unhandledrejection', function(e) {
+          if (e.reason && isViteMsg(e.reason.message || e.reason)) {
+            e.stopImmediatePropagation();
+            e.preventDefault();
+          }
+        }, true);
+      })();
+    </script>
+
     <meta property="og:title" content="Multilingual Scribe - Horn of Africa Speech Dictator & Voice Synthesis" />
     <meta property="og:description" content="Horn of Africa Speech Dictator & Professional Voice Synthesis for Afaan Oromoo, Amharic, and English." />
     <meta property="og:type" content="website" />

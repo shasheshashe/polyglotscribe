@@ -2,15 +2,22 @@
   "entities": {
     "User": {
       "title": "User",
-      "description": "User profile and role",
+      "description": "User profile, status, and role",
       "type": "object",
       "properties": {
         "email": {
           "type": "string"
         },
+        "fullName": {
+          "type": "string"
+        },
         "role": {
           "type": "string",
           "enum": ["admin", "user"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "suspended", "pending"]
         },
         "createdAt": {
           "type": "string",
@@ -25,7 +32,7 @@
       "schema": {
         "$ref": "#/entities/User"
       },
-      "description": "Stores user profiles and their roles."
+      "description": "Stores user profiles, roles, and status for RBAC administration."
     }
   }
 }
