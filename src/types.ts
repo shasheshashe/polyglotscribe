@@ -16,3 +16,15 @@ export interface ToastNotification {
   message: string;
   type: 'success' | 'error' | 'loading' | 'info';
 }
+
+export type UserRole = 'admin' | 'subadmin' | 'user';
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  username?: string;
+  fullName?: string;
+  role: UserRole;
+  status?: 'active' | 'suspended' | 'pending';
+  createdAt: any;
+}

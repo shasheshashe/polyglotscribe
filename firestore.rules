@@ -7,28 +7,46 @@ service cloud.firestore {
 
     function isSignedIn() { return request.auth != null; }
     function isOwner(userId) { return request.auth.uid == userId; }
-    function isAdmin() { return isSignedIn() && (request.auth.token.email == 'negeseshambel@gmail.com' || (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')); }
+    function isAdmin() { 
+      return isSignedIn() && (
+        request.auth.token.email == 'negeseshambel@gmail.com' || 
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+      ); 
+    }
+    function isSubAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'subadmin';
+    }
 
     function isValidUser(data) {
       return data.keys().hasAll(['email', 'role', 'createdAt'])
-        && data.keys().hasOnly(['email', 'role', 'createdAt', 'fullName', 'status'])
+        && data.keys().hasOnly(['email', 'role', 'createdAt', 'fullName', 'status', 'username'])
         && data.email is string && data.email.size() <= 256
-        && (data.role == 'admin' || data.role == 'user')
+        && (data.role == 'admin' || data.role == 'subadmin' || data.role == 'user')
         && (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 256))
         && (!('status' in data) || (data.status in ['active', 'suspended', 'pending']))
+        && (!('username' in data) || (data.username is string && data.username.size() <= 100))
         && data.createdAt is timestamp;
     }
 
     match /users/{userId} {
-      allow read: if isOwner(userId) || isAdmin();
+      allow read: if isOwner(userId) || isAdmin() || isSubAdmin();
       allow create: if (isOwner(userId) || isAdmin()) 
                     && isValidUser(request.resource.data) 
                     && request.resource.data.createdAt == request.time;
-      allow update: if (isOwner(userId) || isAdmin()) 
-                    && isValidUser(request.resource.data)
+      allow update: if isValidUser(request.resource.data)
                     && request.resource.data.createdAt == resource.data.createdAt
-                    && (request.resource.data.role == resource.data.role || isAdmin());
-      allow delete: if isAdmin();
+                    && (
+                      isAdmin()
+                      || (isOwner(userId) && request.resource.data.role == resource.data.role)
+                      || (
+                        isSubAdmin() 
+                        && resource.data.role == 'user' 
+                        && request.resource.data.role == 'user'
+                        && request.resource.data.email == resource.data.email
+                        && (!('fullName' in resource.data) || request.resource.data.fullName == resource.data.fullName)
+                      )
+                    );
+      allow delete: if isAdmin() || (isSubAdmin() && resource.data.role == 'user');
     }
   }
 }

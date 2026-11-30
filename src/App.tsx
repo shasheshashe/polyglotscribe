@@ -24,14 +24,19 @@ import {
   LogIn,
   Share2,
   FileDown,
+  Users,
+  X,
 } from 'lucide-react';
 import { VOICE_CHARACTERS } from './data/voices';
 import { SupportedLanguage, DictationMode, ToastNotification } from './types';
 import { pcmToWavBlob, blobToBase64, exportToWord, exportToPDF, exportToTxt, prepareAudioForTranscription } from './utils/audio';
 
-import { auth, db } from './lib/firebase';
+import {
+  auth,
+  fetchUserProfileWithFallback,
+  listUsersWithFallback,
+} from './lib/firebase';
 import { onAuthStateChanged, signOut, createUserWithEmailAndPassword, signInWithEmailAndPassword } from 'firebase/auth';
-import { doc, setDoc, serverTimestamp, getDoc } from 'firebase/firestore';
 import Auth from './components/Auth';
 import AdminDashboard from './components/AdminDashboard';
 
@@ -79,7 +84,8 @@ export default function App() {
   // Auth State
   const [user, setUser] = useState<any>(null);
   const [showAuth, setShowAuth] = useState(false);
-  const [userRole, setUserRole] = useState<string | null>(null);
+  const [userRole, setUserRole] = useState<'admin' | 'subadmin' | 'user' | null>(null);
+  const [userCount, setUserCount] = useState<number | null>(null);
   const [isAuthChecking, setIsAuthChecking] = useState(true);
 
   // Language States
@@ -150,7 +156,6 @@ export default function App() {
   const universalRecorderRef = useRef<MediaRecorder | null>(null);
   const universalAudioChunksRef = useRef<Blob[]>([]);
 
-
   useEffect(() => {
     let isMounted = true;
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
@@ -164,13 +169,30 @@ export default function App() {
         }
 
         try {
-          const userDoc = await getDoc(doc(db, 'users', currentUser.uid));
+          const userData = await fetchUserProfileWithFallback(currentUser.uid, currentUser);
           if (!isMounted) return;
-          if (userDoc.exists()) {
-            const fetchedRole = userDoc.data()?.role;
-            setUserRole(isAdminEmail ? 'admin' : (fetchedRole || 'user'));
+          if (userData) {
+            const fetchedRole = userData.role;
+            let effectiveRole: 'admin' | 'subadmin' | 'user' = 'user';
+            if (isAdminEmail) {
+              effectiveRole = 'admin';
+            } else if (fetchedRole === 'admin' || fetchedRole === 'subadmin') {
+              effectiveRole = fetchedRole;
+            }
+            setUserRole(effectiveRole);
+            if (effectiveRole === 'subadmin') {
+              setActiveTab('admin');
+            }
+            if (effectiveRole === 'admin' || effectiveRole === 'subadmin') {
+              listUsersWithFallback(currentUser)
+                .then((list) => { if (isMounted) setUserCount(list.length); })
+                .catch(() => {});
+            }
           } else if (isAdminEmail) {
             setUserRole('admin');
+            listUsersWithFallback(currentUser)
+              .then((list) => { if (isMounted) setUserCount(list.length); })
+              .catch(() => {});
           } else {
             setUserRole('user');
           }
@@ -1020,57 +1042,84 @@ export default function App() {
       {/* Top Banner Navigation */}
       <header id="main-header" className="border-b border-slate-800 bg-slate-900/90 backdrop-blur sticky top-0 z-40">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3.5 flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div className="flex items-center gap-4">
-            <div className="bg-slate-800 p-1.5 rounded-xl shadow-md border border-slate-700/50 flex items-center justify-center shrink-0">
+          <div className="flex items-center gap-3.5">
+            <div
+              className="bg-white p-1 rounded-xl shadow-md border border-slate-700/60 flex items-center justify-center shrink-0 w-11 h-11 select-none"
+              title="Salale University Official Logo"
+              aria-label="Salale University Official Logo"
+            >
               <img 
-                src="/logo.jpg" 
+                src="/logo-emblem.png" 
                 alt="Salale University Logo" 
-                className="h-7 w-auto object-contain bg-white rounded-md p-0.5"
+                className="w-full h-full object-contain rounded-lg"
                 onError={(e) => {
-                  e.currentTarget.src = 'https://placehold.co/100x100/1e293b/ffffff?text=SLU';
+                  e.currentTarget.src = '/logo.jpg';
                 }}
               />
             </div>
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-base font-black tracking-tight text-white">Multilingual Scribe</h1>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-                  {userRole === 'admin' ? 'Admin Mode' : 'Horn of Africa AI'}
-                </span>
+                {userRole === 'admin' ? (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                    General Admin
+                  </span>
+                ) : userRole === 'subadmin' ? (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">
+                    Sub-Admin (Moderator)
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                    Horn of Africa AI
+                  </span>
+                )}
               </div>
               <p className="text-slate-400 text-[10px] font-medium">
-                {user?.email?.split('@')[0] || 'Guest Mode'} • Afaan Oromoo • Amharic • English
+                {user?.email?.split('@')[0] || 'Guest Mode'} • Salale University • Afaan Oromoo • Amharic • English
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              id="tab-btn-live"
-              onClick={() => setActiveTab('live')}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1.5 ${
-                activeTab === 'live'
-                  ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/30'
-                  : 'bg-slate-800 text-slate-300 hover:bg-slate-750 hover:text-white'
-              }`}
-            >
-              <Mic className="w-3 h-3" />
-              Live Dictation & Translation
-            </button>
-            <button
-              id="tab-btn-audio"
-              onClick={() => setActiveTab('audio')}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1.5 ${
-                activeTab === 'audio'
-                  ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/30'
-                  : 'bg-slate-800 text-slate-300 hover:bg-slate-750 hover:text-white'
-              }`}
-            >
-              <FileAudio className="w-3 h-3" />
-              Transcribe Audio File
-            </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Sub-admin dedicated User Count pill */}
+            {userRole === 'subadmin' && (
+              <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-purple-500/15 border border-purple-500/30 text-purple-300 text-[11px] font-bold">
+                <Users className="w-3.5 h-3.5 text-purple-400" />
+                <span>{userCount !== null ? `${userCount} Users in System` : 'Users: Syncing...'}</span>
+              </div>
+            )}
 
-            {userRole === 'admin' && (
+            {/* Standard users and General Admin have access to Live dictation & Transcribe tabs */}
+            {userRole !== 'subadmin' && (
+              <>
+                <button
+                  id="tab-btn-live"
+                  onClick={() => setActiveTab('live')}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1.5 ${
+                    activeTab === 'live'
+                      ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/30'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-750 hover:text-white'
+                  }`}
+                >
+                  <Mic className="w-3 h-3" />
+                  Live Dictation & Translation
+                </button>
+                <button
+                  id="tab-btn-audio"
+                  onClick={() => setActiveTab('audio')}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all flex items-center gap-1.5 ${
+                    activeTab === 'audio'
+                      ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/30'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-750 hover:text-white'
+                  }`}
+                >
+                  <FileAudio className="w-3 h-3" />
+                  Transcribe Audio File
+                </button>
+              </>
+            )}
+
+            {(userRole === 'admin' || userRole === 'subadmin') && (
               <button
                 id="tab-btn-admin"
                 onClick={() => setActiveTab('admin')}
@@ -1081,22 +1130,28 @@ export default function App() {
                 }`}
               >
                 <Activity className="w-3 h-3" />
-                Admin Dashboard
+                {userRole === 'admin' 
+                  ? `Admin Dashboard${userCount !== null ? ` (${userCount})` : ''}`
+                  : `User Management${userCount !== null ? ` (${userCount})` : ''}`}
               </button>
             )}
-            <button
-              id="btn-reset-all"
-              onClick={handleReset}
-              className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-800 text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 border border-slate-700/60 transition-all flex items-center gap-1.5"
-              title="Reset all fields"
-            >
-              <RefreshCw className="w-3 h-3" />
-              <span className="hidden md:inline">Reset</span>
-            </button>
+
+            {userRole !== 'subadmin' && (
+              <button
+                id="btn-reset-all"
+                onClick={handleReset}
+                className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-800 text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 border border-slate-700/60 transition-all flex items-center gap-1.5"
+                title="Reset all fields"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span className="hidden md:inline">Reset</span>
+              </button>
+            )}
+
             <button
               id="btn-share-link"
               onClick={copyPublicLink}
-              className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-600/20 text-emerald-400 hover:text-emerald-300 hover:bg-emerald-600/30 border border-emerald-500/30 transition-all flex items-center gap-1.5 ml-2"
+              className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-600/20 text-emerald-400 hover:text-emerald-300 hover:bg-emerald-600/30 border border-emerald-500/30 transition-all flex items-center gap-1.5 ml-1"
               title="Share Public Link"
             >
               <Share2 className="w-3 h-3" />
@@ -1105,7 +1160,7 @@ export default function App() {
             <button
               id="btn-logout"
               onClick={() => signOut(auth)}
-              className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-800 text-slate-400 hover:text-white hover:bg-slate-700 border border-slate-700/60 transition-all flex items-center gap-1.5 ml-2"
+              className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-800 text-slate-400 hover:text-white hover:bg-slate-700 border border-slate-700/60 transition-all flex items-center gap-1.5 ml-1"
               title="Sign Out"
             >
               <LogOut className="w-3 h-3" />
@@ -1136,6 +1191,22 @@ export default function App() {
             {/* Control Sidebar Panel */}
             <aside id="sidebar-controls" className="lg:col-span-3 space-y-4">
               <div className="bg-slate-900 rounded-2xl border border-slate-800 p-5 shadow-lg space-y-5">
+                {/* Official University Institutional Emblem - Automatically visible to all users */}
+                <div className="flex items-center gap-3 pb-3 border-b border-slate-800/80">
+                  <div className="w-10 h-10 bg-white rounded-xl p-1 shadow-sm border border-slate-700/60 flex items-center justify-center shrink-0">
+                    <img 
+                      src="/logo-emblem.png" 
+                      alt="Salale University Emblem" 
+                      className="w-full h-full object-contain rounded-lg"
+                      onError={(e) => { e.currentTarget.src = '/logo.jpg'; }}
+                    />
+                  </div>
+                  <div className="min-w-0 text-left">
+                    <p className="text-xs font-black text-white truncate">Salale University</p>
+                    <p className="text-[10px] text-indigo-400 font-semibold truncate">Yuunivarsiitii Salaalee • ሰላሌ</p>
+                  </div>
+                </div>
+
                 {/* Voice Dictation Hub */}
                 <div className="text-center">
                   <div className="flex justify-center mb-3">
@@ -1959,20 +2030,36 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 3: ADMIN DASHBOARD */}
-        {activeTab === 'admin' && userRole === 'admin' && (
-          <AdminDashboard currentUser={user} />
+        {/* TAB 3: ADMIN / SUBADMIN DASHBOARD */}
+        {activeTab === 'admin' && (userRole === 'admin' || userRole === 'subadmin') && (
+          <AdminDashboard 
+            currentUser={user} 
+            currentUserRole={userRole} 
+            onUserCountUpdate={setUserCount}
+          />
         )}
       </main>
 
-      
-      {/* Footer */}
-      <footer className="w-full text-center py-6 mt-auto border-t border-slate-800/60 flex flex-col gap-1 items-center justify-center relative z-10 bg-slate-950/50 backdrop-blur-sm">
-        <p className="text-sm font-semibold text-slate-300 tracking-wide">
-          Developed by Salale University Instructors &copy; 2026
-        </p>
+      {/* Footer with University Logo */}
+      <footer className="w-full text-center py-6 mt-auto border-t border-slate-800/60 flex flex-col gap-2 items-center justify-center relative z-10 bg-slate-950/50 backdrop-blur-sm">
+        <div className="flex items-center gap-2">
+          <div 
+            className="w-7 h-7 bg-white rounded-lg p-0.5 border border-slate-700/60 flex items-center justify-center shadow-sm shrink-0 select-none"
+            title="Salale University Official Emblem"
+          >
+            <img 
+              src="/logo-emblem.png" 
+              alt="Salale University Logo" 
+              className="w-full h-full object-contain rounded-md"
+              onError={(e) => { e.currentTarget.src = '/logo.jpg'; }}
+            />
+          </div>
+          <p className="text-sm font-semibold text-slate-300 tracking-wide">
+            Developed by Salale University Instructors &copy; 2026
+          </p>
+        </div>
         <p className="text-xs text-slate-500 font-medium tracking-wider uppercase">
-          Address: Fiche
+          Yuunivarsiitii Salaalee • ሰላሌ ዩኒቨርሲቲ • Address: Fiche, Ethiopia
         </p>
       </footer>
 

@@ -1,17 +1,17 @@
 import React, { useState } from 'react';
-import { auth, db } from '../lib/firebase';
+import { auth, createUserDocWithFallback } from '../lib/firebase';
 import { 
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword,
 } from 'firebase/auth';
-import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
-import { Languages, User, Lock, Mail, Activity, LogIn, UserPlus } from 'lucide-react';
+import { Languages, User, Lock, Mail, Activity, LogIn, UserPlus, Eye, EyeOff } from 'lucide-react';
 
 export default function Auth({ onAuthSuccess }: { onAuthSuccess: () => void }) {
   const [isLogin, setIsLogin] = useState(true);
   const [username, setUsername] = useState('');
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -22,8 +22,14 @@ export default function Auth({ onAuthSuccess }: { onAuthSuccess: () => void }) {
     setError('');
     setSuccess('');
 
-    // Treat username as email if not containing '@'
-    const email = username.toLowerCase() === 'shambel121419' ? 'negeseshambel@gmail.com' : username;
+    // Treat username as email: if not containing '@', normalize to system @scribe.app domain
+    const trimmedInput = username.trim();
+    let email = trimmedInput.toLowerCase();
+    if (email === 'shambel121419') {
+      email = 'negeseshambel@gmail.com';
+    } else if (!email.includes('@')) {
+      email = `${email}@scribe.app`;
+    }
 
     try {
       if (isLogin) {
@@ -31,16 +37,26 @@ export default function Auth({ onAuthSuccess }: { onAuthSuccess: () => void }) {
         onAuthSuccess();
       } else {
         const userCredential = await createUserWithEmailAndPassword(auth, email, password);
-        // Create user doc - assign admin if it matches the specific email
-        const assignedRole = (email.toLowerCase() === 'negeseshambel@gmail.com' || username.toLowerCase() === 'shambel121419') ? 'admin' : 'user';
+        // Create user doc - assign admin if it matches the specific email or admin username
+        const assignedRole = (email.toLowerCase() === 'negeseshambel@gmail.com' || trimmedInput.toLowerCase() === 'shambel121419') ? 'admin' : 'user';
         
         try {
-          await setDoc(doc(db, 'users', userCredential.user.uid), {
-            email: userCredential.user.email,
-            fullName: fullName,
+          const userPayload: {
+            email: string;
+            fullName: string;
+            role: string;
+            status: string;
+            username?: string;
+          } = {
+            email: userCredential.user.email || email,
+            fullName: fullName || trimmedInput,
             role: assignedRole,
-            createdAt: serverTimestamp(),
-          });
+            status: 'active',
+          };
+          if (!trimmedInput.includes('@')) {
+            userPayload.username = trimmedInput.toLowerCase();
+          }
+          await createUserDocWithFallback(userCredential.user.uid, userPayload, userCredential.user);
         } catch (dbErr: any) {
           console.warn('User profile creation notice (will synchronize when online):', dbErr?.message || dbErr);
         }
@@ -66,18 +82,25 @@ export default function Auth({ onAuthSuccess }: { onAuthSuccess: () => void }) {
       <div className="w-full max-w-md bg-slate-900 rounded-2xl border border-slate-800 p-8 shadow-2xl">
         <div className="flex flex-col items-center text-center mb-8">
           <div className="mb-4">
-            <img 
-              src="/logo.jpg" 
-              alt="Logo" 
-              className="h-10 w-auto object-contain bg-white rounded-xl p-1 shadow-md shadow-indigo-500/10"
-              onError={(e) => {
-                e.currentTarget.src = 'https://placehold.co/100x100/1e293b/ffffff?text=MS';
-              }}
-            />
+            <div className="w-20 h-20 bg-white rounded-2xl p-1.5 shadow-xl shadow-indigo-500/10 border border-slate-700/50 flex items-center justify-center mx-auto">
+              <img 
+                src="/logo-emblem.png" 
+                alt="Salale University Logo" 
+                className="w-full h-full object-contain rounded-xl"
+                onError={(e) => {
+                  e.currentTarget.src = '/logo.jpg';
+                }}
+              />
+            </div>
           </div>
-          <h1 className="text-lg font-black tracking-tight text-white mt-2">Multilingual Scribe</h1>
-          <p className="text-slate-400 text-sm mt-2">
-            {isLogin ? 'Sign in to access your workspace' : 'Create an account to get started'}
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-800/80 border border-slate-700/60 text-slate-300 text-[11px] font-semibold mb-2">
+            <span>Salale University</span>
+            <span className="text-slate-500">•</span>
+            <span className="text-indigo-400">Yuunivarsiitii Salaalee</span>
+          </div>
+          <h1 className="text-xl font-black tracking-tight text-white">Multilingual Scribe</h1>
+          <p className="text-slate-400 text-xs sm:text-sm mt-1.5 max-w-xs">
+            {isLogin ? 'Sign in to access your speech & translation workspace' : 'Create an account to get started'}
           </p>
         </div>
 
@@ -113,7 +136,7 @@ export default function Auth({ onAuthSuccess }: { onAuthSuccess: () => void }) {
             </div>
           )}
           <div className="space-y-1.5">
-            <label className="text-xs font-bold text-slate-300 uppercase tracking-wide">Email / Admin Username</label>
+            <label className="text-xs font-bold text-slate-300 uppercase tracking-wide">Username or Email</label>
             <div className="relative">
               <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
                 <User className="h-4 w-4 text-slate-500" />
@@ -124,7 +147,7 @@ export default function Auth({ onAuthSuccess }: { onAuthSuccess: () => void }) {
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 outline-none transition-all"
-                placeholder="Email address (or admin username)"
+                placeholder="Username (e.g. subadmin_om) or Email"
               />
             </div>
           </div>
@@ -136,13 +159,21 @@ export default function Auth({ onAuthSuccess }: { onAuthSuccess: () => void }) {
                 <Lock className="h-4 w-4 text-slate-500" />
               </div>
               <input
-                type="password"
+                type={showPassword ? 'text' : 'password'}
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 outline-none transition-all"
+                className="w-full pl-10 pr-10 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 outline-none transition-all"
                 placeholder="••••••••"
               />
+              <button
+                type="button"
+                onClick={() => setShowPassword(!showPassword)}
+                className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-500 hover:text-slate-300 transition-colors"
+                title={showPassword ? 'Hide password' : 'Show password'}
+              >
+                {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
             </div>
           </div>
 

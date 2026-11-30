@@ -13,11 +13,14 @@
         },
         "role": {
           "type": "string",
-          "enum": ["admin", "user"]
+          "enum": ["admin", "subadmin", "user"]
         },
         "status": {
           "type": "string",
           "enum": ["active", "suspended", "pending"]
+        },
+        "username": {
+          "type": "string"
         },
         "createdAt": {
           "type": "string",
